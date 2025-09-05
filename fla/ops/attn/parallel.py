@@ -84,7 +84,7 @@ def parallel_attn_fwd_kernel(
         # [BS, BV]
         b_v = tl.load(p_v, boundary_check=(0, 1))
         # [BT, BS]
-        b_s = tl.dot(b_q, b_k) * scale * RCP_LN2
+        b_s = scale * RCP_LN2 * tl.dot(b_q, b_k)
 
         if USE_G:
             o_k = i_s + tl.arange(0, BS)
@@ -118,7 +118,7 @@ def parallel_attn_fwd_kernel(
         # [BS, BV]
         b_v = tl.load(p_v, boundary_check=(0, 1))
         # [BT, BS]
-        b_s = tl.dot(b_q, b_k) * scale * RCP_LN2
+        b_s = scale * RCP_LN2 * tl.dot(b_q, b_k)
 
         if USE_G:
             b_gk = tl.load(g_cumsum + (bos + o_k) * HQ + i_hq, mask=m_k, other=0).to(tl.float32)
@@ -162,153 +162,154 @@ def parallel_attn_bwd_kernel_preprocess(
     tl.store(delta + i_n, b_delta.to(delta.dtype.element_ty))
 
 
+# @triton.heuristics({
+#     'USE_G': lambda args: args['g_cumsum'] is not None,
+#     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+# })
+# @triton.jit(do_not_specialize=['T'])
+# def parallel_attn_bwd_kernel_dq(
+#     q,
+#     k,
+#     v,
+#     lse,
+#     delta,
+#     do,
+#     dq,
+#     dg_cumsum,
+#     g_cumsum,
+#     scale,
+#     cu_seqlens,
+#     chunk_indices,
+#     T,
+#     B: tl.constexpr,
+#     H: tl.constexpr,
+#     HQ: tl.constexpr,
+#     G: tl.constexpr,
+#     K: tl.constexpr,
+#     V: tl.constexpr,
+#     BT: tl.constexpr,
+#     BS: tl.constexpr,
+#     BK: tl.constexpr,
+#     BV: tl.constexpr,
+#     IS_VARLEN: tl.constexpr,
+#     USE_G: tl.constexpr
+# ):
+#     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+#     i_b, i_hq = i_bh // HQ, i_bh % HQ
+#     i_h = i_hq // G
+
+#     if IS_VARLEN:
+#         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+#         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+#         T = eos - bos
+#     else:
+#         i_n = i_b
+#         bos, eos = i_n * T, i_n * T + T
+#     # NOTE: we must multiply RCP_LN2 after tl.dot for high precision
+#     RCP_LN2: tl.constexpr = 1.4426950216
+
+#     p_q = tl.make_block_ptr(q + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
+#     p_dq = tl.make_block_ptr(dq + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
+#     p_do = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
+#     p_lse = tl.make_block_ptr(lse + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
+#     p_delta = tl.make_block_ptr(delta + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
+
+#     # [BT, BK]
+#     b_q = tl.load(p_q, boundary_check=(0, 1))
+#     # [BT, BV]
+#     b_do = tl.load(p_do, boundary_check=(0, 1))
+#     # [BT]
+#     b_lse = tl.load(p_lse, boundary_check=(0,))
+#     b_delta = tl.load(p_delta, boundary_check=(0,))
+
+#     # [BT, BK]
+#     b_dq = tl.zeros([BT, BK], dtype=tl.float32)
+#     if USE_G:
+#         b_dg = tl.zeros([BT, ], dtype=tl.float32)
+#         p_gq = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
+#         b_gq = tl.load(p_gq, boundary_check=(0,)).to(tl.float32)
+#     else:
+#         b_gq = None
+#         b_dg = None
+
+#     o_q = i_t * BT + tl.arange(0, BT)
+#     for i_s in range(0, i_t * BT, BS):
+#         p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
+#         p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
+
+#         o_k = i_s + tl.arange(0, BS)
+#         m_k = o_k < T
+#         # [BK, BS]
+#         b_k = tl.load(p_k, boundary_check=(0, 1))
+#         # [BV, BS]
+#         b_v = tl.load(p_v, boundary_check=(0, 1))
+#         # [BT, BS]
+#         b_s = scale * RCP_LN2 * tl.dot(b_q, b_k)
+#         if USE_G:
+#             b_gk = tl.load(g_cumsum + (bos + o_k) * HQ + i_hq, mask=m_k, other=0).to(tl.float32)
+#             b_s += b_gq[:, None] - b_gk[None, :]
+
+#         b_s = tl.where((o_q[:, None] >= o_k[None, :]) & m_k[None, :], b_s, float('-inf'))
+#         b_p = exp2(b_s - b_lse[:, None])
+#         # [BT, BV] @ [BV, BS] -> [BT, BS]
+#         b_dp = tl.dot(b_do, b_v)
+#         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
+#         # [BT, BS] @ [BS, BK] -> [BT, BK]
+#         b_dq += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k))
+#         if USE_G:
+#             b_dg += tl.sum(b_ds, 1)
+
+#     # [BT]
+#     o_q = i_t * BT + tl.arange(0, BT)
+#     for i_s in range(i_t * BT, min((i_t + 1) * BT, T), BS):
+#         p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
+#         p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
+
+#         # [BS]
+#         o_k = i_s + tl.arange(0, BS)
+#         m_k = o_k < T
+#         # [BK, BS]
+#         b_k = tl.load(p_k, boundary_check=(0, 1))
+#         # [BV, BS]
+#         b_v = tl.load(p_v, boundary_check=(0, 1))
+#         # [BT, BS]
+#         b_s = scale * RCP_LN2 * tl.dot(b_q, b_k)
+
+#         if USE_G:
+#             p_gk = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_s,), (BS,), (0,))
+#             b_gk = tl.load(p_gk, boundary_check=(0,)).to(tl.float32)
+#             b_s += b_gq[:, None] - b_gk[None, :]
+#         b_p = tl.where((o_q[:, None] >= o_k[None, :]) & m_k[None, :], exp2(b_s - b_lse[:, None]), 0)
+
+#         # [BT, BV] @ [BV, BS] -> [BT, BS]
+#         b_dp = tl.dot(b_do, b_v)
+#         b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
+#         # [BT, BS] @ [BS, BK] -> [BT, BK]
+#         b_dq += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k))
+#         if USE_G:
+#             b_dg += tl.sum(b_ds, 1)
+
+#     b_dq *= scale
+#     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), boundary_check=(0, 1))
+#     if USE_G:
+#         p_dg = tl.make_block_ptr(dg_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
+#         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), boundary_check=(0,))
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g_cumsum'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.jit(do_not_specialize=['T'])
-def parallel_attn_bwd_kernel_dq(
+def parallel_attn_bwd_kernel_dqkv(
     q,
     k,
     v,
+    g_cumsum,
     lse,
     delta,
     do,
     dq,
-    dg_cumsum,
-    g_cumsum,
-    scale,
-    cu_seqlens,
-    chunk_indices,
-    T,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    HQ: tl.constexpr,
-    G: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    USE_G: tl.constexpr
-):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_b, i_hq = i_bh // HQ, i_bh % HQ
-    i_h = i_hq // G
-
-    if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-        T = eos - bos
-    else:
-        i_n = i_b
-        bos, eos = i_n * T, i_n * T + T
-    # NOTE: we must multiply RCP_LN2 after tl.dot for high precision
-    RCP_LN2: tl.constexpr = 1.4426950216
-
-    p_q = tl.make_block_ptr(q + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
-    p_dq = tl.make_block_ptr(dq + (bos * HQ + i_hq) * K, (T, K), (HQ*K, 1), (i_t * BT, 0), (BT, BK), (1, 0))
-    p_do = tl.make_block_ptr(do + (bos * HQ + i_hq) * V, (T, V), (HQ*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
-    p_lse = tl.make_block_ptr(lse + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
-    p_delta = tl.make_block_ptr(delta + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
-
-    # [BT, BK]
-    b_q = tl.load(p_q, boundary_check=(0, 1))
-    # [BT, BV]
-    b_do = tl.load(p_do, boundary_check=(0, 1))
-    # [BT]
-    b_lse = tl.load(p_lse, boundary_check=(0,))
-    b_delta = tl.load(p_delta, boundary_check=(0,))
-
-    # [BT, BK]
-    b_dq = tl.zeros([BT, BK], dtype=tl.float32)
-    if USE_G:
-        b_dg = tl.zeros([BT, ], dtype=tl.float32)
-        p_gq = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
-        b_gq = tl.load(p_gq, boundary_check=(0,)).to(tl.float32)
-    else:
-        b_gq = None
-        b_dg = None
-
-    o_q = i_t * BT + tl.arange(0, BT)
-    for i_s in range(0, i_t * BT, BS):
-        p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
-        p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
-
-        o_k = i_s + tl.arange(0, BS)
-        m_k = o_k < T
-        # [BK, BS]
-        b_k = tl.load(p_k, boundary_check=(0, 1))
-        # [BV, BS]
-        b_v = tl.load(p_v, boundary_check=(0, 1))
-        # [BT, BS]
-        b_s = tl.dot(b_q, b_k) * scale * RCP_LN2
-        if USE_G:
-            b_gk = tl.load(g_cumsum + (bos + o_k) * HQ + i_hq, mask=m_k, other=0).to(tl.float32)
-            b_s += b_gq[:, None] - b_gk[None, :]
-
-        b_s = tl.where((o_q[:, None] >= o_k[None, :]) & m_k[None, :], b_s, float('-inf'))
-        b_p = exp2(b_s - b_lse[:, None])
-        # [BT, BV] @ [BV, BS] -> [BT, BS]
-        b_dp = tl.dot(b_do, b_v)
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
-        # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dq += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k))
-        if USE_G:
-            b_dg += tl.sum(b_ds, 1)
-
-    # [BT]
-    o_q = i_t * BT + tl.arange(0, BT)
-    for i_s in range(i_t * BT, min((i_t + 1) * BT, T), BS):
-        p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H*K), (0, i_s), (BK, BS), (0, 1))
-        p_v = tl.make_block_ptr(v + (bos * H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_s), (BV, BS), (0, 1))
-
-        # [BS]
-        o_k = i_s + tl.arange(0, BS)
-        m_k = o_k < T
-        # [BK, BS]
-        b_k = tl.load(p_k, boundary_check=(0, 1))
-        # [BV, BS]
-        b_v = tl.load(p_v, boundary_check=(0, 1))
-        # [BT, BS]
-        b_s = tl.dot(b_q, b_k) * scale * RCP_LN2
-
-        if USE_G:
-            p_gk = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_s,), (BS,), (0,))
-            b_gk = tl.load(p_gk, boundary_check=(0,)).to(tl.float32)
-            b_s += b_gq[:, None] - b_gk[None, :]
-        b_p = tl.where((o_q[:, None] >= o_k[None, :]) & m_k[None, :], exp2(b_s - b_lse[:, None]), 0)
-
-        # [BT, BV] @ [BV, BS] -> [BT, BS]
-        b_dp = tl.dot(b_do, b_v)
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
-        # [BT, BS] @ [BS, BK] -> [BT, BK]
-        b_dq += tl.dot(b_ds.to(b_k.dtype), tl.trans(b_k))
-        if USE_G:
-            b_dg += tl.sum(b_ds, 1)
-
-    b_dq *= scale
-    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), boundary_check=(0, 1))
-    if USE_G:
-        p_dg = tl.make_block_ptr(dg_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_t * BT,), (BT,), (0,))
-        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), boundary_check=(0,))
-
-
-@triton.heuristics({
-    'USE_G': lambda args: args['g_cumsum'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-})
-@triton.jit(do_not_specialize=['T'])
-def parallel_attn_bwd_kernel_dkv(
-    q,
-    k,
-    v,
-    g_cumsum,
-    lse,
-    delta,
-    do,
     dk,
     dv,
     dg_cumsum,
@@ -381,7 +382,7 @@ def parallel_attn_bwd_kernel_dkv(
         b_lse = tl.load(p_lse, boundary_check=(0,))
         b_delta = tl.load(p_delta, boundary_check=(0,))
         # [BT, BS]
-        b_s = tl.dot(b_k, tl.trans(b_q)) * scale * RCP_LN2
+        b_s = scale * RCP_LN2 * tl.dot(b_k, tl.trans(b_q))
         if USE_G:
             p_gq = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_s,), (BS,), (0,))
             b_gq = tl.load(p_gq, boundary_check=(0,)).to(tl.float32)
@@ -395,6 +396,15 @@ def parallel_attn_bwd_kernel_dkv(
         b_ds = b_p * (b_dp - b_delta[None, :])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
         b_dk += tl.dot(b_ds.to(b_q.dtype), b_q)
+        
+        # [BS, BK]
+        # [BS, BT] @ [BT, BK] -> [BS, BK]
+        p_dq = dq + (bos * HQ + i_hq) * K
+        l = tl.arange(0, BS) * HQ * K
+        c = tl.arange(0, BK)
+        b_dq_indices = l[:, None] + c[None, :]
+        mask = (l < T)[:, None] & (c < K)[None, :]
+        tl.atomic_add(p_dq + b_dq_indices, tl.dot(tl.trans(b_ds).to(b_k.dtype), b_k) * scale, mask=mask)
         if USE_G:
             b_dg -= tl.sum(b_ds, 1)
 
@@ -415,7 +425,7 @@ def parallel_attn_bwd_kernel_dkv(
         b_lse = tl.load(p_lse, boundary_check=(0,))
         b_delta = tl.load(p_delta, boundary_check=(0,))
         # [BT, BS]
-        b_s = tl.dot(b_k, tl.trans(b_q)) * scale * RCP_LN2
+        b_s = scale * RCP_LN2 * tl.dot(b_k, tl.trans(b_q))
         if USE_G:
             p_gq = tl.make_block_ptr(g_cumsum + bos * HQ + i_hq, (T,), (HQ,), (i_s,), (BS,), (0,))
             b_gq = tl.load(p_gq, boundary_check=(0,)).to(tl.float32)
@@ -429,6 +439,14 @@ def parallel_attn_bwd_kernel_dkv(
         b_ds = b_p * (b_dp - b_delta[None, :])
         # [BT, BS] @ [BS, BK] -> [BT, BK]
         b_dk += tl.dot(b_ds.to(b_q.dtype), b_q)
+
+        # [BS, BT] @ [BT, BK] -> [BS, BK]
+        p_dq = dq + (bos * HQ + i_hq) * K
+        l = tl.arange(0, BS) * HQ * K
+        c = tl.arange(0, BK)
+        b_dq_indices = l[:, None] + c[None, :]
+        mask = (l < T)[:, None] & (c < K)[None, :]
+        tl.atomic_add(p_dq + b_dq_indices, tl.dot(tl.trans(b_ds).to(b_k.dtype), b_k) * scale, mask=mask)
         if USE_G:
             b_dg -= tl.sum(b_ds, 1)
 
@@ -540,18 +558,21 @@ def parallel_attn_bwd(
         BK = max(triton.next_power_of_2(K), 16)
         BV = max(triton.next_power_of_2(V), 16)
         num_warps = 8
+        num_stages = 4
     elif check_shared_mem('ampere'):
         BS = 32
         BK = max(triton.next_power_of_2(K), 16)
         BV = max(triton.next_power_of_2(V), 16)
         BT = 128 if K <= 64 else 64
         num_warps = 4
+        num_stages = 1
     else:
         BT = 64
         BS = 32
         BK = max(triton.next_power_of_2(K), 16)
         BV = min(max(triton.next_power_of_2(V), 16), 64)
         num_warps = 2
+        num_stages = 4
 
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -559,7 +580,7 @@ def parallel_attn_bwd(
 
     delta = parallel_attn_bwd_preprocess(o, do)
 
-    dq = torch.empty(B, T, HQ, K, dtype=k.dtype if H == HQ else torch.float, device=q.device)
+    dq = torch.zeros(B, T, HQ, K, dtype=k.dtype if H == HQ else torch.float, device=q.device)
     dk = torch.empty(B, T, HQ, K, dtype=k.dtype if H == HQ else torch.float, device=q.device)
     dv = torch.empty(B, T, HQ, V, dtype=v.dtype if H == HQ else torch.float, device=q.device)
     grid = (NV, NT, B * HQ)
@@ -569,7 +590,33 @@ def parallel_attn_bwd(
         dg_cumsum = torch.empty(B, T, HQ, dtype=torch.float, device=q.device)
         dg_cumsum_k = torch.empty(B, T, HQ, dtype=torch.float, device=q.device)
 
-    parallel_attn_bwd_kernel_dq[grid](
+    # parallel_attn_bwd_kernel_dq[grid](
+    #     q=q,
+    #     k=k,
+    #     v=v,
+    #     g_cumsum=g_cumsum,
+    #     lse=lse,
+    #     delta=delta,
+    #     do=do,
+    #     dq=dq,
+    #     dg_cumsum=dg_cumsum,
+    #     cu_seqlens=cu_seqlens,
+    #     chunk_indices=chunk_indices,
+    #     scale=scale,
+    #     T=T,
+    #     B=B,
+    #     H=H,
+    #     HQ=HQ,
+    #     G=G,
+    #     K=K,
+    #     V=V,
+    #     BT=BT,
+    #     BS=BS,
+    #     BK=BK,
+    #     BV=BV,
+    #     num_warps=num_warps,
+    # )
+    parallel_attn_bwd_kernel_dqkv[grid](
         q=q,
         k=k,
         v=v,
@@ -578,31 +625,6 @@ def parallel_attn_bwd(
         delta=delta,
         do=do,
         dq=dq,
-        dg_cumsum=dg_cumsum,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        scale=scale,
-        T=T,
-        B=B,
-        H=H,
-        HQ=HQ,
-        G=G,
-        K=K,
-        V=V,
-        BT=BT,
-        BS=BS,
-        BK=BK,
-        BV=BV,
-        num_warps=num_warps,
-    )
-    parallel_attn_bwd_kernel_dkv[grid](
-        q=q,
-        k=k,
-        v=v,
-        g_cumsum=g_cumsum,
-        lse=lse,
-        delta=delta,
-        do=do,
         dk=dk,
         dv=dv,
         dg_cumsum=dg_cumsum_k,
@@ -621,6 +643,7 @@ def parallel_attn_bwd(
         BK=BK,
         BV=BV,
         num_warps=num_warps,
+        num_stages=num_stages
     )
     dk = reduce(dk, 'b t (h g) k -> b t h k', g=G, reduction='sum')
     dv = reduce(dv, 'b t (h g) v -> b t h v', g=G, reduction='sum')
